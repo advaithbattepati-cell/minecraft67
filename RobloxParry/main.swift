@@ -18,6 +18,7 @@ final class AutoParry: ObservableObject {
     @Published var threshold = 4.0           // % of pixels (color) or mean diff % (motion)
     @Published var regionW = 40.0            // % of screen width, centered
     @Published var regionH = 40.0            // % of screen height, centered
+    @Published var delayMs = 0.0             // wait after detection before pressing F
     @Published var cooldown = 0.4            // seconds between presses
     @Published var onlyRoblox = true
     @Published var metric = 0.0
@@ -113,7 +114,8 @@ final class AutoParry: ObservableObject {
                     let focused = !onlyRoblox || (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").localizedCaseInsensitiveContains("roblox")
                     if m >= threshold && focused && Date().timeIntervalSince(lastPress) > cooldown {
                         lastPress = Date(); presses += 1
-                        pressF()
+                        let d = delayMs
+                        Task { if d > 0 { try? await Task.sleep(nanoseconds: UInt64(d * 1_000_000)) }; self.pressF() }
                     }
                 } else {
                     status = "Capture failed (Screen Recording permission?)"
@@ -165,6 +167,7 @@ struct ContentView: View {
             slider("Trigger threshold", $ap.threshold, 0.5...50)
             slider("Region width %", $ap.regionW, 5...100)
             slider("Region height %", $ap.regionH, 5...100)
+            slider("Parry delay (ms)", $ap.delayMs, 0...1000)
             slider("Cooldown (s)", $ap.cooldown, 0.1...2)
             Toggle("Only press F while Roblox is the active app", isOn: $ap.onlyRoblox)
             ProgressView(value: min(ap.metric, 50), total: 50) { Text("Live signal: \(ap.metric, specifier: "%.1f") (trigger at \(ap.threshold, specifier: "%.1f"))").font(.caption) }
