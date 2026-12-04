@@ -6,7 +6,15 @@ import ApplicationServices
 enum DetectMode: String, CaseIterable, Identifiable {
     case color = "Color match"
     case motion = "Sudden change"
+    case learned = "Learned moves"
     var id: String { rawValue }
+}
+
+struct Move: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var delayMs: Double = 0       // wait after the template finishes matching before pressing F
+    var frames: [[UInt8]]         // grayscale 32x32 frames sampled at ~30 fps
 }
 
 @MainActor
@@ -22,6 +30,18 @@ final class AutoParry: ObservableObject {
     @Published var cooldown = 0.4            // seconds between presses
     @Published var onlyRoblox = true
     @Published var metric = 0.0
+    @Published var moves: [Move] = []
+    @Published var matchThreshold = 8.0      // mean pixel difference %, lower = stricter
+    @Published var templateFrames = 12.0     // length of a recorded move, in frames (~30 per second)
+    @Published var recordLeft = 0
+    @Published var bestMatch = "-"
+    private var recordBuf: [[UInt8]] = []
+    private static let saveURL: URL = {
+        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("RobloxParry")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d.appendingPathComponent("moves.json")
+    }()
+    func save() { try? JSONEncoder().encode(moves).write(to: Self.saveURL) }
     @Published var presses = 0
     @Published var status = "Stopped"
 
@@ -32,7 +52,15 @@ final class AutoParry: ObservableObject {
         // F8 toggles on/off from anywhere (needs Accessibility permission)
         monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
             if e.keyCode == 100 { Task { @MainActor in self?.toggle() } }
+            if e.keyCode == 101 { Task { @MainActor in self?.startRecording() } }   // F9
         }
+        if let d = try? Data(contentsOf: Self.saveURL), let m = try? JSONDecoder().decode([Move].self, from: d) { moves = m }
+    }
+
+    /// F9: record the next N frames as a new move. Start first, then press F9 the instant the attack begins.
+    func startRecording() {
+        guard running, mode == .learned else { status = "Start in 'Learned moves' mode, then press F9"; return }
+        recordBuf = []; recordLeft = Int(templateFrames); status = "Recording move…"
     }
 
     func toggle() { running ? stop() : start() }
@@ -79,10 +107,16 @@ final class AutoParry: ObservableObject {
                     ?? content.displays.first else { status = "No display"; running = false; return }
             let filter = SCContentFilter(display: display, excludingWindows: [])
             var prev: [UInt8]? = nil
+            var lastFrame = Date.distantPast
+            var history: [[UInt8]] = []
             var lastPress = Date.distantPast
-            let n = 64
 
             while !Task.isCancelled {
+                let n = mode == .learned ? 32 : 64
+                if mode == .learned && Date().timeIntervalSince(lastFrame) < 0.033 {
+                    try? await Task.sleep(nanoseconds: 3_000_000); continue
+                }
+                lastFrame = Date()
                 let w = Double(display.width) * regionW / 100, h = Double(display.height) * regionH / 100
                 let cfg = SCStreamConfiguration()
                 cfg.sourceRect = CGRect(x: (Double(display.width) - w) / 2, y: (Double(display.height) - h) / 2, width: w, height: h)
@@ -101,7 +135,7 @@ final class AutoParry: ObservableObject {
                         }
                         m = Double(hits) / Double(n * n) * 100
                     case .motion:
-                        if let p = prev {
+                        if let p = prev, p.count == px.count {
                             var sum = 0
                             for i in stride(from: 0, to: px.count, by: 4) {
                                 sum += abs(Int(px[i]) - Int(p[i])) + abs(Int(px[i+1]) - Int(p[i+1])) + abs(Int(px[i+2]) - Int(p[i+2]))
@@ -109,10 +143,44 @@ final class AutoParry: ObservableObject {
                             m = Double(sum) / Double(n * n * 3) / 255 * 100
                         }
                         prev = px
+                    case .learned:
+                        var g = [UInt8](repeating: 0, count: n * n)
+                        for i in 0..<(n * n) { g[i] = UInt8((Int(px[i*4]) * 77 + Int(px[i*4+1]) * 150 + Int(px[i*4+2]) * 29) >> 8) }
+                        history.append(g)
+                        if history.count > 30 { history.removeFirst() }
+                        if recordLeft > 0 {
+                            recordBuf.append(g); recordLeft -= 1
+                            if recordLeft == 0 {
+                                moves.append(Move(name: "Move \(moves.count + 1)", frames: recordBuf)); save()
+                                status = "Recorded. Name it and set its delay."
+                                history.removeAll()
+                            }
+                        } else {
+                            var best = (name: "-", score: 100.0, delay: 0.0)
+                            for mv in moves where history.count >= mv.frames.count {
+                                let k = mv.frames.count
+                                var sum = 0
+                                for f in 0..<k {
+                                    let live = history[history.count - k + f], tpl = mv.frames[f]
+                                    for j in 0..<(n * n) { sum += abs(Int(live[j]) - Int(tpl[j])) }
+                                }
+                                let score = Double(sum) / Double(k * n * n) / 255 * 100
+                                if score < best.score { best = (mv.name, score, mv.delayMs) }
+                            }
+                            bestMatch = String(format: "%@ (%.1f)", best.name, best.score)
+                            m = 100 - best.score   // higher = closer match
+                            let focused = !onlyRoblox || (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").localizedCaseInsensitiveContains("roblox")
+                            if best.score <= matchThreshold && focused && Date().timeIntervalSince(lastPress) > cooldown {
+                                lastPress = Date(); presses += 1
+                                let d = best.delay
+                                Task { if d > 0 { try? await Task.sleep(nanoseconds: UInt64(d * 1_000_000)) }; self.pressF() }
+                                history.removeAll()
+                            }
+                        }
                     }
                     metric = m
                     let focused = !onlyRoblox || (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").localizedCaseInsensitiveContains("roblox")
-                    if m >= threshold && focused && Date().timeIntervalSince(lastPress) > cooldown {
+                    if mode != .learned && m >= threshold && focused && Date().timeIntervalSince(lastPress) > cooldown {
                         lastPress = Date(); presses += 1
                         let d = delayMs
                         Task { if d > 0 { try? await Task.sleep(nanoseconds: UInt64(d * 1_000_000)) }; self.pressF() }
@@ -121,7 +189,7 @@ final class AutoParry: ObservableObject {
                     status = "Capture failed (Screen Recording permission?)"
                     try? await Task.sleep(nanoseconds: 500_000_000)
                 }
-                try? await Task.sleep(nanoseconds: 8_000_000) // ~60+ checks/sec max
+                if mode != .learned { try? await Task.sleep(nanoseconds: 8_000_000) }
             }
         } catch {
             status = "Error: \(error.localizedDescription)"; running = false
@@ -164,10 +232,25 @@ struct ContentView: View {
                 HStack { ColorPicker("Trigger color", selection: $ap.targetColor); Button("Pick from screen center") { ap.calibrate() } }
                 slider("Color tolerance", $ap.tolerance, 5...150)
             }
-            slider("Trigger threshold", $ap.threshold, 0.5...50)
+            if ap.mode == .learned {
+                slider("Match strictness", $ap.matchThreshold, 1...25)
+                slider("Move length (frames)", $ap.templateFrames, 6...24)
+                Text("1) Start, 2) have someone use a move on you / a dummy, press F9 the moment it begins, 3) set its delay so F lands in the parry window.").font(.caption).foregroundStyle(.secondary)
+                Text("Best match now: \(ap.bestMatch)").font(.caption)
+                ForEach($ap.moves) { $mv in
+                    HStack {
+                        TextField("Name", text: $mv.name).frame(width: 110)
+                        Slider(value: $mv.delayMs, in: 0...1000)
+                        Text("\(Int(mv.delayMs))ms").frame(width: 55)
+                        Button("✕") { ap.moves.removeAll { $0.id == mv.id } }
+                    }
+                }
+            } else {
+                slider("Trigger threshold", $ap.threshold, 0.5...50)
+            }
             slider("Region width %", $ap.regionW, 5...100)
             slider("Region height %", $ap.regionH, 5...100)
-            slider("Parry delay (ms)", $ap.delayMs, 0...1000)
+            if ap.mode != .learned { slider("Parry delay (ms)", $ap.delayMs, 0...1000) }
             slider("Cooldown (s)", $ap.cooldown, 0.1...2)
             Toggle("Only press F while Roblox is the active app", isOn: $ap.onlyRoblox)
             ProgressView(value: min(ap.metric, 50), total: 50) { Text("Live signal: \(ap.metric, specifier: "%.1f") (trigger at \(ap.threshold, specifier: "%.1f"))").font(.caption) }
@@ -177,7 +260,8 @@ struct ContentView: View {
                 Spacer()
                 Text(ap.status).font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(20).frame(width: 440)
+        }.padding(20).frame(width: 480)
+        .onChange(of: ap.moves) { ap.save() }
     }
     func slider(_ t: String, _ v: Binding<Double>, _ r: ClosedRange<Double>) -> some View {
         HStack { Text(t).frame(width: 130, alignment: .leading); Slider(value: v, in: r); Text(String(format: "%.1f", v.wrappedValue)).frame(width: 40) }
